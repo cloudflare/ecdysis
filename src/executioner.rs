@@ -44,8 +44,18 @@ pub fn upgrade(fds: Vec<ListenerInfo>) -> UpgradeFinished {
     }
 
     log::debug!("In child, inherited files should be:\n {:?}", fds);
-    let pipes = UpgradePipes::new()?;
-    let child = exec_upgraded(&pipes.fds, fds.clone())?;
+    let started = UpgradePipes::new().and_then(|pipes| {
+        let child = exec_upgraded(&pipes.fds, fds.clone())?;
+        Ok((pipes, child))
+    });
+    let (pipes, child) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            // No child was started, so clear the flag to allow a later upgrade attempt.
+            UPGRADING.store(false, Ordering::Release);
+            return Err(e);
+        }
+    };
     let (recv_ready, send_listeners) = pipes.take_pipes();
 
     let send = send_fds(send_listeners, fds);
@@ -258,4 +268,31 @@ fn ready_pipes() -> Result<(os_pipe::PipeReader, i32), UpgradeError> {
     let send_ready_fd = clone_fd(send_ready.as_raw_fd())?;
     unset_cloexec(send_ready_fd);
     Ok((recv_ready, send_ready_fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `exec_upgraded` fails before spawning anything when the working directory no longer exists.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_spawn_does_not_block_later_upgrades() {
+        let orig_dir = env::current_dir().unwrap();
+        let gone = env::temp_dir().join(format!("ecdysis-test-{}", std::process::id()));
+        std::fs::create_dir(&gone).unwrap();
+        env::set_current_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+
+        let first = upgrade(Vec::new());
+        let second = upgrade(Vec::new());
+        env::set_current_dir(orig_dir).unwrap();
+
+        assert!(matches!(first, Err(UpgradeError::NotStarted(_))));
+        match second {
+            Err(UpgradeError::NotStarted(msg)) => assert_ne!(msg, "Already in upgrade"),
+            _ => panic!("second attempt should fail the same way as the first"),
+        }
+        assert!(!UPGRADING.load(Ordering::Acquire));
+    }
 }
