@@ -117,6 +117,14 @@ async fn spawn_ecdysis_echo_server(
     systemd_notify_socket_path: String,
     systemd_sock: (String, i32),
 ) -> JoinHandle<()> {
+    spawn_ecdysis_echo_server_with_env(systemd_notify_socket_path, systemd_sock, vec![]).await
+}
+
+async fn spawn_ecdysis_echo_server_with_env(
+    systemd_notify_socket_path: String,
+    systemd_sock: (String, i32),
+    extra_env: Vec<(&'static str, String)>,
+) -> JoinHandle<()> {
     let listen_fdnames = build_listen_fdnames_env(systemd_sock);
 
     let handle = tokio::task::spawn(async move {
@@ -135,6 +143,7 @@ async fn spawn_ecdysis_echo_server(
                 ("NOTIFY_SOCKET", systemd_notify_socket_path),
                 ("LISTEN_FDNAMES", listen_fdnames),
             ])
+            .envs(extra_env)
             .current_dir("../")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -383,5 +392,91 @@ async fn test_socket_partial_shutdown() {
             handle.await.unwrap();
         } => ()
     }
+    mock_systemd_socket.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_upgrade_timeout_allows_slow_child() {
+    let systemd_notify_socket_path = "/var/run/ecdysis.sock";
+
+    let mock_systemd_socket = MockSystemdSocket::new(systemd_notify_socket_path);
+    let systemd_activated_sock = SystemdActivatedUnixSocket::new().await;
+    // the child takes longer than the default 5 second upgrade timeout to become ready
+    let handle = spawn_ecdysis_echo_server_with_env(
+        systemd_notify_socket_path.to_owned(),
+        systemd_activated_sock.name_fd_tuple(),
+        vec![
+            ("ECDYSIS_UPGRADE_TIMEOUT_SECS", "15".into()),
+            ("ECDYSIS_CHILD_READY_DELAY_SECS", "7".into()),
+        ],
+    )
+    .await;
+
+    let parent_pid = mock_systemd_socket
+        .expect_ready_datagram(Duration::from_secs(10))
+        .await;
+    assert_reload_count("localhost:22222", 0).await;
+
+    signal_process(parent_pid, SignalKind::hangup()).await;
+    let child_pid = mock_systemd_socket
+        .expect_reloading_datagrams(Duration::from_secs(20))
+        .await;
+    assert_ne!(child_pid, parent_pid, "slow child should have taken over");
+    assert!(is_process_running(child_pid).await);
+    wait_for_process_shutdown(parent_pid, Duration::from_secs(10)).await;
+    assert_reload_count("localhost:22222", 1).await;
+
+    signal_process(child_pid, SignalKind::user_defined1()).await;
+    mock_systemd_socket
+        .expect_stopping_datagram(Duration::from_secs(10))
+        .await;
+    wait_for_process_shutdown(child_pid, Duration::from_secs(10)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    mock_systemd_socket.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_default_upgrade_timeout_kills_slow_child() {
+    let systemd_notify_socket_path = "/var/run/ecdysis.sock";
+
+    let mock_systemd_socket = MockSystemdSocket::new(systemd_notify_socket_path);
+    let systemd_activated_sock = SystemdActivatedUnixSocket::new().await;
+    let handle = spawn_ecdysis_echo_server_with_env(
+        systemd_notify_socket_path.to_owned(),
+        systemd_activated_sock.name_fd_tuple(),
+        vec![("ECDYSIS_CHILD_READY_DELAY_SECS", "7".into())],
+    )
+    .await;
+
+    let parent_pid = mock_systemd_socket
+        .expect_ready_datagram(Duration::from_secs(10))
+        .await;
+    assert_reload_count("localhost:22222", 0).await;
+
+    // the upgrade fails, and the parent declares itself ready again
+    signal_process(parent_pid, SignalKind::hangup()).await;
+    let ready_pid = mock_systemd_socket
+        .expect_reloading_datagrams(Duration::from_secs(20))
+        .await;
+    assert_eq!(ready_pid, parent_pid, "parent should keep running");
+    assert!(is_process_running(parent_pid).await);
+    assert_reload_count("localhost:22222", 0).await;
+
+    signal_process(parent_pid, SignalKind::user_defined1()).await;
+    mock_systemd_socket
+        .expect_stopping_datagram(Duration::from_secs(10))
+        .await;
+    wait_for_process_shutdown(parent_pid, Duration::from_secs(10)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .unwrap()
+        .unwrap();
     mock_systemd_socket.cleanup().await;
 }
