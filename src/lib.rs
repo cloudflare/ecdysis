@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::exit,
+    time::Duration,
 };
 
 use socket2::Socket;
@@ -29,7 +30,7 @@ use socket2::Socket;
 #[cfg(feature = "tokio_ecdysis")]
 pub use {crate::seqpacket::UnixSeqpacketListenerStream, tokio_seqpacket::UnixSeqpacketListener};
 
-use executioner::{upgrade, UpgradeFinished};
+use executioner::{upgrade, UpgradeFinished, DEFAULT_UPGRADE_TIMEOUT};
 use inheriter::{init_child, InheritError};
 use registry::{ListenerRegistry, SockInfo};
 
@@ -60,6 +61,7 @@ pub struct Ecdysis {
     registry: ListenerRegistry,
     ready_notifier: Option<os_pipe::PipeWriter>,
     pid_file: Option<PathBuf>,
+    upgrade_timeout: Duration,
     child: bool,
 }
 
@@ -96,6 +98,7 @@ impl Ecdysis {
             ready_notifier,
             child,
             pid_file: None,
+            upgrade_timeout: DEFAULT_UPGRADE_TIMEOUT,
         }
     }
 
@@ -117,6 +120,17 @@ impl Ecdysis {
         self.pid_file = Some(PathBuf::from(pid_file.as_ref()))
     }
 
+    /// Set how long a child started by [`Ecdysis::upgrade`] has to call [`Ecdysis::ready`] before
+    /// it is considered broken. If the child has not signalled readiness by then, the parent kills
+    /// it and `upgrade` returns `UpgradeError::ChildTimeout`. Defaults to 5 seconds.
+    ///
+    /// This setting is read by the process that calls `upgrade`, i.e. the parent. A new value
+    /// therefore only takes effect for upgrades started by a process that was itself built and
+    /// configured with it.
+    pub fn set_upgrade_timeout(&mut self, timeout: Duration) {
+        self.upgrade_timeout = timeout;
+    }
+
     fn write_pidfile(&self) -> io::Result<()> {
         match &self.pid_file {
             Some(pid_file) => utils::write_pid_file(pid_file),
@@ -128,7 +142,7 @@ impl Ecdysis {
     /// is not called, the parent will continue to listen and accept connections on the listening
     /// sockets. The child will also be able to start accepting connections. If ready is not called
     /// in the child, the parent will eventually timeout and kill the child on the assumption that
-    /// something is broken in the child.
+    /// something is broken in the child. See [`Ecdysis::set_upgrade_timeout`].
     pub fn ready(&mut self) -> io::Result<()> {
         self.registry.close_inherited();
 
@@ -146,7 +160,7 @@ impl Ecdysis {
     pub fn upgrade(&self) -> UpgradeFinished {
         let fds = self.registry.get_fds_for_child();
         log::warn!("Ecdysis starting upgrade");
-        upgrade(fds).map_err(|e| {
+        upgrade(fds, self.upgrade_timeout).map_err(|e| {
             log::warn!("Upgrade failed! - {e}");
             let _ = self.write_pidfile();
             e

@@ -20,6 +20,12 @@ use crate::{
 
 pub type UpgradeFinished = Result<(), UpgradeError>;
 
+/// Default time a child is given to call `ready()` before the parent kills it.
+pub(crate) const DEFAULT_UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
+
+// How often the parent checks whether the child has exited while waiting for it to be ready.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
 #[derive(derive_more::From, derive_more::Display)]
 #[display("{_variant}")]
 pub enum UpgradeError {
@@ -37,7 +43,7 @@ pub enum UpgradeError {
     SerializationError(bincode::Error), //TODO: grr, figure out bincode error
 }
 
-pub fn upgrade(fds: Vec<ListenerInfo>) -> UpgradeFinished {
+pub fn upgrade(fds: Vec<ListenerInfo>, timeout: Duration) -> UpgradeFinished {
     // Equivalent to .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
     if UPGRADING.swap(true, Ordering::Acquire) {
         return Err(UpgradeError::NotStarted(String::from("Already in upgrade")));
@@ -49,7 +55,7 @@ pub fn upgrade(fds: Vec<ListenerInfo>) -> UpgradeFinished {
     let (recv_ready, send_listeners) = pipes.take_pipes();
 
     let send = send_fds(send_listeners, fds);
-    let waitc = wait_child(child);
+    let waitc = wait_child(child, timeout);
     let waitr = wait_ready(recv_ready);
 
     // The waitr thread is the arbiter of "moving on". It will
@@ -159,19 +165,16 @@ fn send_fds(
     })
 }
 
-// Check that the child is still running for 5 seconds after launch. If the child
+// Check that the child is still running for `timeout` after launch. If the child
 // exits or the there is a timeout, exit the thread. In the case of a timeout, kill the child
 // before exiting. Thread exits successfully if neither of those conditions have been met when
 // the spawning thread sets UPGRADING to false.
-//
-// TODO: timeout param
-fn wait_child(mut child: Child) -> thread::JoinHandle<UpgradeFinished> {
+fn wait_child(mut child: Child, timeout: Duration) -> thread::JoinHandle<UpgradeFinished> {
     thread::spawn(move || {
         let start = Instant::now();
-        let timeout = Duration::from_secs(5);
 
         while start.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(CHILD_POLL_INTERVAL.min(timeout.saturating_sub(start.elapsed())));
 
             proc_wait(&mut child)?;
 
@@ -258,4 +261,84 @@ fn ready_pipes() -> Result<(os_pipe::PipeReader, i32), UpgradeError> {
     let send_ready_fd = clone_fd(send_ready.as_raw_fd())?;
     unset_cloexec(send_ready_fd);
     Ok((recv_ready, send_ready_fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    use super::*;
+
+    // UPGRADING is process-global, so tests that depend on it must not run concurrently.
+    static UPGRADING_LOCK: Mutex<()> = Mutex::new(());
+
+    fn spawn_long_running_child() -> (Child, Pid) {
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("failed to spawn test child");
+        let pid = Pid::from_raw(child.id() as i32);
+        (child, pid)
+    }
+
+    #[test]
+    fn wait_child_kills_child_after_configured_timeout() {
+        let _guard = UPGRADING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        UPGRADING.store(true, Ordering::Release);
+        let (child, pid) = spawn_long_running_child();
+        let timeout = Duration::from_millis(1200);
+
+        let start = Instant::now();
+        let result = wait_child(child, timeout).join().unwrap();
+        let elapsed = start.elapsed();
+        UPGRADING.store(false, Ordering::Release);
+
+        assert!(matches!(result, Err(UpgradeError::ChildTimeout)));
+        assert!(
+            elapsed >= timeout,
+            "child was killed after {elapsed:?}, before the {timeout:?} timeout"
+        );
+        assert!(
+            elapsed < DEFAULT_UPGRADE_TIMEOUT,
+            "child was killed after {elapsed:?}, so the configured timeout was not used"
+        );
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH), "child was not reaped");
+    }
+
+    #[test]
+    fn wait_child_honours_timeouts_shorter_than_the_poll_interval() {
+        let _guard = UPGRADING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        UPGRADING.store(true, Ordering::Release);
+        let (child, _pid) = spawn_long_running_child();
+        let timeout = Duration::from_millis(100);
+
+        let start = Instant::now();
+        let result = wait_child(child, timeout).join().unwrap();
+        let elapsed = start.elapsed();
+        UPGRADING.store(false, Ordering::Release);
+
+        assert!(matches!(result, Err(UpgradeError::ChildTimeout)));
+        assert!(
+            elapsed < CHILD_POLL_INTERVAL,
+            "child was killed after {elapsed:?}, overshooting the {timeout:?} timeout"
+        );
+    }
+
+    #[test]
+    fn wait_child_leaves_child_running_when_upgrade_finishes_before_timeout() {
+        let _guard = UPGRADING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        UPGRADING.store(true, Ordering::Release);
+        let (child, pid) = spawn_long_running_child();
+
+        let waitc = wait_child(child, Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(700));
+        UPGRADING.store(false, Ordering::Release);
+        let result = waitc.join().unwrap();
+
+        assert!(result.is_ok());
+        assert_eq!(kill(pid, None), Ok(()), "child should still be running");
+        let _ = kill(pid, nix::sys::signal::Signal::SIGKILL);
+    }
 }
