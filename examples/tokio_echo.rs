@@ -94,6 +94,9 @@ async fn main() {
         .partial_stop_on_socket("/tmp/ecdysis_partial_exit.sock")
         .unwrap();
     ecdysis_builder.set_pid_file("./pidfile");
+    if let Some(timeout) = duration_from_env_secs("ECDYSIS_UPGRADE_TIMEOUT_SECS") {
+        ecdysis_builder.set_upgrade_timeout(timeout);
+    }
     #[cfg(feature = "systemd_notify")]
     if let Err(err) = ecdysis_builder.enable_systemd_notifications() {
         log::info!("Failed to enable systemd notifications: {err}");
@@ -138,6 +141,14 @@ async fn main() {
         tokio::spawn(echo_server(sd_unix_stream))
     };
 
+    // Simulate a child with slow initialisation, to exercise the upgrade timeout.
+    if reload_count > 0 {
+        if let Some(delay) = duration_from_env_secs("ECDYSIS_CHILD_READY_DELAY_SECS") {
+            log::info!("delaying ready() by {delay:?}");
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     let (_tokio_ecdysis, ecdysis_fut) = ecdysis_builder.ready().unwrap();
 
     let exit = ecdysis_fut.await;
@@ -164,6 +175,11 @@ async fn main() {
         "Graceful exit {:?} after ecdysis stop (reason: {exit:?})",
         exit_start_time.elapsed()
     );
+}
+
+fn duration_from_env_secs(name: &str) -> Option<Duration> {
+    let secs = env::var(name).ok()?.parse::<u64>().unwrap();
+    Some(Duration::from_secs(secs))
 }
 
 fn set_listen_pid() {
