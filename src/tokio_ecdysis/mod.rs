@@ -23,7 +23,6 @@ use {
 };
 
 #[cfg(target_os = "linux")]
-#[cfg(feature = "systemd_sockets")]
 use tokio_seqpacket::UnixSeqpacketListener;
 
 use bytes::Bytes;
@@ -320,7 +319,18 @@ impl TokioEcdysis {
         &self.inner
     }
 
-    /// Listen on a unix domain socket. Returns a [`StoppableStream`'] ready for the tokio reactor
+    fn build_socket_unix<P>(&self, path: P) -> io::Result<UnixListener>
+    where
+        P: AsRef<Path> + std::fmt::Debug,
+    {
+        let listener = self.inner.listen_unix(path)?;
+        // Note that removing this line may cause tokio to panic, as creating blocking sockets
+        // isn't allowed by default. See github.com/tokio-rs/tokio/issues/7172 for details.
+        listener.set_nonblocking(true)?;
+        UnixListener::from_std(listener)
+    }
+
+    /// Listen on a unix domain socket. Returns a [`StoppableStream`] ready for the tokio reactor
     pub fn listen_unix<P>(
         &self,
         stop_on_shutdown: StopOnShutdown,
@@ -329,16 +339,24 @@ impl TokioEcdysis {
     where
         P: AsRef<Path> + std::fmt::Debug,
     {
-        let listener = self.inner.listen_unix(path)?;
-        // Note that removing this line will cause tokio to panic, as creating blocking sockets
-        // isn't allowed by default. See github.com/tokio-rs/tokio/issues/7172 for details.
-        listener.set_nonblocking(true)?;
-        let listener = UnixListener::from_std(listener)?;
-        let listener = UnixListenerStream::new(listener);
+        let listener = UnixListenerStream::new(self.build_socket_unix(path)?);
         Ok(self
             .supervisor
             .read()
             .supervise_stream(listener, stop_on_shutdown))
+    }
+
+    /// Listen on a unix domain socket. Returns a [`Stoppable<UnixListener>`] ready for the tokio reactor
+    pub fn build_stoppable_socket_unix<P>(
+        &self,
+        stop_on_shutdown: StopOnShutdown,
+        path: P,
+    ) -> io::Result<Stoppable<UnixListener>>
+    where
+        P: AsRef<Path> + std::fmt::Debug,
+    {
+        let listener = self.build_socket_unix(path)?;
+        Ok(self.supervisor.read().supervise(listener, stop_on_shutdown))
     }
 
     /// Listen on a unix seqpacket socket. Returns a [`StoppableStream`] ready for the tokio reactor
@@ -359,6 +377,21 @@ impl TokioEcdysis {
             .supervise_stream(listener, stop_on_shutdown))
     }
 
+    /// Listen on a Unix seqpacket socket. Returns a [`Stoppable<UnixSeqpacketListener>`] ready for
+    /// the Tokio reactor.
+    #[cfg(target_os = "linux")]
+    pub fn build_stoppable_socket_unix_seqpacket<P>(
+        &self,
+        stop_on_shutdown: StopOnShutdown,
+        path: P,
+    ) -> io::Result<Stoppable<UnixSeqpacketListener>>
+    where
+        P: AsRef<Path> + std::fmt::Debug,
+    {
+        let listener = self.inner.listen_unix_seqpacket(path)?;
+        Ok(self.supervisor.read().supervise(listener, stop_on_shutdown))
+    }
+
     /// Listen on a TCP socket. Returns a StoppableStream ready for the tokio reactor
     pub fn listen_tcp(
         &self,
@@ -372,6 +405,15 @@ impl TokioEcdysis {
         })
     }
 
+    fn build_socket_tcp<F>(&self, addr: SocketAddr, sock_build: F) -> io::Result<TcpListener>
+    where
+        F: FnOnce(Socket, SocketAddr) -> io::Result<std::net::TcpListener>,
+    {
+        let listener = self.inner.build_listen_tcp(addr, sock_build)?;
+        listener.set_nonblocking(true)?;
+        TcpListener::from_std(listener)
+    }
+
     /// Listen on a TCP socket. Returns a [`StoppableStream`] ready for the tokio reactor. See
     /// [`Ecdysis::build_listen_tcp()`] for details about the closure argument.
     pub fn build_listen_tcp<F>(
@@ -383,14 +425,26 @@ impl TokioEcdysis {
     where
         F: FnOnce(Socket, SocketAddr) -> io::Result<std::net::TcpListener>,
     {
-        let listener = self.inner.build_listen_tcp(addr, sock_build)?;
-        listener.set_nonblocking(true)?;
-        let listener = TcpListener::from_std(listener)?;
-        let listener = TcpListenerStream::new(listener);
+        let listener = TcpListenerStream::new(self.build_socket_tcp(addr, sock_build)?);
         Ok(self
             .supervisor
             .read()
             .supervise_stream(listener, stop_on_shutdown))
+    }
+
+    /// Listen on a TCP socket. Returns [`Stoppable<TcpListener>`] ready for the tokio reactor. See
+    /// [`Ecdysis::build_listen_tcp()`] for details about the closure argument.
+    pub fn build_stoppable_socket_tcp<F>(
+        &self,
+        stop_on_shutdown: StopOnShutdown,
+        addr: SocketAddr,
+        sock_build: F,
+    ) -> io::Result<Stoppable<TcpListener>>
+    where
+        F: FnOnce(Socket, SocketAddr) -> io::Result<std::net::TcpListener>,
+    {
+        let listener = self.build_socket_tcp(addr, sock_build)?;
+        Ok(self.supervisor.read().supervise(listener, stop_on_shutdown))
     }
 
     /// Listen on a UDP socket. Returns a [`StoppableStream`] ready for the tokio reactor. See
@@ -872,5 +926,130 @@ impl TokioEcdysisUpgrader {
                 }
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+    use tokio::{
+        net::{TcpStream, UnixStream},
+        time::timeout,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn stoppable_unix_socket_accepts_and_stops_on_shutdown() {
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("stoppable.sock");
+        let ecdysis = TokioEcdysis::new();
+        let listener = ecdysis
+            .build_stoppable_socket_unix(StopOnShutdown::Yes, &socket_path)
+            .unwrap();
+
+        let client = UnixStream::connect(&socket_path).await.unwrap();
+        let (stream, _) = listener
+            .until_stopped(|listener| listener.accept())
+            .await
+            .expect("accept should complete before Stoppable would be interrupted")
+            .expect("accept should complete with a stream");
+        drop(stream);
+        drop(client);
+
+        let accept = listener.until_stopped(|listener| listener.accept());
+        tokio::pin!(accept);
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+
+        ecdysis
+            .supervisor
+            .write()
+            .stop_all(ExitCondition::Stop)
+            .unwrap();
+
+        let stopped = timeout(Duration::from_secs(1), accept)
+            .await
+            .expect("accept did not stop after shutdown");
+        assert!(stopped.is_none());
+    }
+
+    #[tokio::test]
+    async fn stoppable_tcp_socket_accepts_and_stops_on_shutdown() {
+        let ecdysis = TokioEcdysis::new();
+        let listener = ecdysis
+            .build_stoppable_socket_tcp(
+                StopOnShutdown::Yes,
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                |socket, addr| {
+                    socket.bind(&addr.into())?;
+                    socket.listen(128)?;
+                    Ok(socket.into())
+                },
+            )
+            .unwrap();
+        let addr = listener.as_unstoppable_ref().local_addr().unwrap();
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener
+            .until_stopped(|listener| listener.accept())
+            .await
+            .expect("accept stopped before receiving a connection")
+            .expect("failed to accept a connection");
+        drop(stream);
+        drop(client);
+
+        let accept = listener.until_stopped(|listener| listener.accept());
+        tokio::pin!(accept);
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+
+        ecdysis
+            .supervisor
+            .write()
+            .stop_all(ExitCondition::Stop)
+            .unwrap();
+
+        let stopped = timeout(Duration::from_secs(1), accept)
+            .await
+            .expect("accept did not stop after shutdown");
+        assert!(stopped.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stoppable_unix_seqpacket_socket_accepts_and_stops_on_shutdown() {
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("stoppable_seqpacket.sock");
+        let ecdysis = TokioEcdysis::new();
+        let mut listener = ecdysis
+            .build_stoppable_socket_unix_seqpacket(StopOnShutdown::Yes, &socket_path)
+            .unwrap();
+
+        let client = tokio_seqpacket::UnixSeqpacket::connect(&socket_path)
+            .await
+            .unwrap();
+        let stream = listener
+            .until_stopped_mut(|listener| listener.accept())
+            .await
+            .expect("accept stopped before receiving a connection")
+            .expect("failed to accept a connection");
+        drop(stream);
+        drop(client);
+
+        let accept = listener.until_stopped_mut(|listener| listener.accept());
+        tokio::pin!(accept);
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+
+        ecdysis
+            .supervisor
+            .write()
+            .stop_all(ExitCondition::Stop)
+            .unwrap();
+
+        let stopped = timeout(Duration::from_secs(1), accept)
+            .await
+            .expect("accept did not stop after shutdown");
+        assert!(stopped.is_none());
     }
 }
