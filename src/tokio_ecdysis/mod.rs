@@ -976,6 +976,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stoppable_prefers_shutdown_over_ready_operation() {
+        let mut supervisor = Supervisor::new();
+        let stoppable = supervisor.supervise((), StopOnShutdown::Yes);
+        supervisor.stop_all(ExitCondition::Stop).unwrap();
+
+        // Both shutdown and the operation are immediately ready. The biased
+        // select must poll shutdown first and return None; returning Some would
+        // mean the operation won despite the stop already having been signalled.
+        assert!(stoppable
+            .until_stopped(|_| std::future::ready(()))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn stoppable_tcp_socket_accepts_and_stops_on_shutdown() {
         let ecdysis = TokioEcdysis::new();
         let listener = ecdysis
