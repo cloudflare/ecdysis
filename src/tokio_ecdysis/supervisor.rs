@@ -157,8 +157,12 @@ impl<S> Stoppable<S> {
         };
 
         tokio::select! {
+            // Bias towards stopping so that operations cannot start if a stop
+            // has already been signalled.
+            biased;
+
+            _ = stopped_fut => None,
            output = f(&self.s) => Some(output),
-           _ = stopped_fut => None,
         }
     }
 
@@ -180,8 +184,12 @@ impl<S> Stoppable<S> {
         };
 
         tokio::select! {
+            // Bias towards stopping so that operations cannot start if a stop
+            // has already been signalled.
+            biased;
+
+            _ = stopped_fut => None,
            output = f(&mut self.s) => Some(output),
-           _ = stopped_fut => None,
         }
     }
 }
