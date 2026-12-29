@@ -1,5 +1,13 @@
 
+1.2.0
+- 2026-12-10 feat: make the child ready timeout configurable
+- 2026-12-29 fix(tokio_ecdysis): handle supervisor channel closure
+- 2026-12-28 fix(tokio_ecdysis stoppable sockets): bias towards stopping
+- 2026-12-28 feat(tokio_ecdysis): stoppable Unix Stream/Seqpacket and TCP sockets
+- 2026-04-23 ci: add Semgrep OSS scanning workflow
+
 1.1.1
+- 2026-04-14 Release 1.1.1
 - 2026-04-10 Fix Cargo.toml formatting
 - 2026-04-09 Set O_NONBLOCK on seqpacket listen socket
 - 2026-04-09 Export UnixSeqpacketListenerStream
