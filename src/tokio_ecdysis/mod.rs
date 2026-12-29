@@ -239,7 +239,10 @@ impl TokioEcdysisBuilder {
 
     /// Consume this builder and signal readiness to parent. Returns an `Arc<TokioEcdysis>`, with
     /// which further sockets may optionally be created, and also returns with a Future to await
-    /// for the upgrade or shutdown.
+    /// for the upgrade or shutdown. Tasks spawned on Stoppable sockets created with the
+    /// returned [`TokioEcdysis`] instance will be forcefully and unconditionally shut down if
+    /// the returned future and all `Arc<TokioEcdysis>` handles are dropped before a shutdown is
+    /// signalled.
     pub fn ready(
         self,
     ) -> io::Result<(
@@ -286,12 +289,17 @@ impl TokioEcdysisBuilder {
 ///
 /// Optionally TokioEcdysis can listen for a second unix signal which will gracefully shut the
 /// ecdysis down (following the same steps described above, just without the fork-exec to spin up
-/// a child instnace) - see `exit_on_signal`.
+/// a child instance) - see `exit_on_signal`.
 ///
 /// The Streams returned by `listen_*` and `build_listen_tcp` are instances of [`StoppableStream`]
 /// which is a thin wrapper around [`TcpListener`] and [`UnixListener`] that allows stream of new
 /// connections to be stopped by the supervisor, closing the listening socket. Ongoing connections
 /// that were already established are maintained until they exit naturally.
+/// Likewise, the sockets returned by `build_stoppable_*` are instances of [`Stoppable<S>`], which
+/// is a thin wrapper around the socket to allow the spawning of tasks that can be stopped by the
+/// supervisor. For an instance returned by [`TokioEcdysisBuilder::ready()`], these tasks are
+/// unconditionally and forcefully stopped if the associated upgrade future and all
+/// `Arc<TokioEcdysis>` handles are dropped before a shutdown is signalled.
 pub struct TokioEcdysis {
     supervisor: RwLock<Supervisor>,
     inner: Ecdysis,
@@ -976,6 +984,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stoppable_unix_socket_accepts_after_ecdysis_drops_after_stop() {
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("stoppable.sock");
+        let ecdysis = TokioEcdysis::new();
+        let listener = ecdysis
+            .build_stoppable_socket_unix(StopOnShutdown::No, &socket_path)
+            .unwrap();
+
+        let accept = listener.until_stopped(|listener| listener.accept());
+        tokio::pin!(accept);
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+
+        ecdysis
+            .supervisor
+            .write()
+            .stop_all(ExitCondition::Stop)
+            .unwrap();
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+
+        // StopOnShutdown::No opts out of Stop, so closing the supervisor afterwards
+        // must not cancel the operation. Connecting after the drop proves that the
+        // pending accept can still complete instead of merely remaining pending.
+        drop(ecdysis);
+
+        let client = UnixStream::connect(&socket_path).await.unwrap();
+        let (stream, _) = timeout(Duration::from_secs(1), accept)
+            .await
+            .expect("accept did not finish after TokioEcdysis was dropped")
+            .expect("accept should continue after an opted-out shutdown")
+            .expect("accept should complete with a stream");
+        drop(stream);
+        drop(client);
+    }
+
+    #[tokio::test]
     async fn stoppable_prefers_shutdown_over_ready_operation() {
         let mut supervisor = Supervisor::new();
         let stoppable = supervisor.supervise((), StopOnShutdown::Yes);
@@ -988,6 +1031,25 @@ mod tests {
             .until_stopped(|_| std::future::ready(()))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn stoppable_stops_when_supervisor_drops_before_notification() {
+        let supervisor = Supervisor::new();
+        let stoppable = supervisor.supervise((), StopOnShutdown::No);
+        let operation = stoppable.until_stopped(|_| std::future::pending::<()>());
+        tokio::pin!(operation);
+
+        assert!(futures::poll!(operation.as_mut()).is_pending());
+
+        // No shutdown notification was sent, so even StopOnShutdown::No must be
+        // cancelled by supervisor closure. Because the operation itself stays
+        // pending forever, Ready(None) can only come from handling that closure.
+        drop(supervisor);
+        assert!(matches!(
+            futures::poll!(operation.as_mut()),
+            std::task::Poll::Ready(None)
+        ));
     }
 
     #[tokio::test]

@@ -140,29 +140,50 @@ impl<S> Stoppable<S> {
         &mut self.s
     }
 
+    async fn block_until_should_shutdown(
+        stop_on_shutdown: &StopOnShutdown,
+        mut rx: Receiver<Option<ExitCondition>>,
+    ) {
+        loop {
+            if !stop_on_shutdown.should_continue(&rx.borrow()) {
+                return;
+            }
+
+            if let Err(_e) = rx.changed().await {
+                if rx.borrow().is_none() {
+                    // This should ideally never happen in normal operation, but is documented as a
+                    // risk in method documentation for Stoppable and TokioEcdysis.
+                    log::error!("Supervisor for Stoppable<S> was dropped before proper shutdown signal was received, unconditionally stopping");
+                    return;
+                }
+
+                // A stop was already delivered and this Stoppable opted out of shutdown.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     /// Takes a closure given a reference to the inner object. The closure should return a future
     /// that does the desired operation on the inner object. The future will be run, but
-    /// interrupted as soon as stopped by the associated Supervisor. None is returned if the future
-    /// was interrupted.
+    /// interrupted as soon as stopped by the associated supervisor (e.g. [`super::TokioEcdysis`]
+    /// for stoppable sockets and streams). None is returned if the future was interrupted.
+    /// Note that the future will also be forcefully interrupted if the associated supervisor is
+    /// dropped before a proper shutdown notification is received. For a
+    /// [`super::TokioEcdysis`] returned by [`super::TokioEcdysisBuilder::ready()`], this occurs
+    /// when the upgrade future and all `Arc` handles to that instance have been dropped without a
+    /// shutdown being signalled.
     pub async fn until_stopped<'a, O, F>(&'a self, f: impl FnOnce(&'a S) -> F) -> Option<O>
     where
         F: Future<Output = O>,
     {
-        let mut rx = self.rx.clone();
-
-        let stopped_fut = async {
-            while self.stop_on_shutdown.should_continue(&rx.borrow()) {
-                rx.changed().await.unwrap();
-            }
-        };
-
+        let rx = self.rx.clone();
         tokio::select! {
             // Bias towards stopping so that operations cannot start if a stop
             // has already been signalled.
             biased;
 
-            _ = stopped_fut => None,
-           output = f(&self.s) => Some(output),
+            _ = Self::block_until_should_shutdown(&self.stop_on_shutdown, rx) => None,
+            output = f(&self.s) => Some(output),
         }
     }
 
@@ -174,22 +195,15 @@ impl<S> Stoppable<S> {
     where
         F: Future<Output = O>,
     {
-        let rx = &mut self.rx;
+        let rx = self.rx.clone();
         let stop_on_shutdown = &self.stop_on_shutdown;
-
-        let stopped_fut = async {
-            while stop_on_shutdown.should_continue(&rx.borrow()) {
-                rx.changed().await.unwrap();
-            }
-        };
-
         tokio::select! {
             // Bias towards stopping so that operations cannot start if a stop
             // has already been signalled.
             biased;
 
-            _ = stopped_fut => None,
-           output = f(&mut self.s) => Some(output),
+            _ = Self::block_until_should_shutdown(stop_on_shutdown, rx) => None,
+            output = f(&mut self.s) => Some(output),
         }
     }
 }
